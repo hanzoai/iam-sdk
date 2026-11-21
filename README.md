@@ -2,6 +2,8 @@
 
 # @hanzo/iam
 
+[![Open in Hanzo](https://hanzo.app/badges/open-in-hanzo.svg)](https://hanzo.app/dev/open?repo=github.com/hanzoai/iam-sdk&ref=main&action=open) [![Edit with Hanzo](https://hanzo.app/badges/edit-with-hanzo.svg)](https://hanzo.app/dev/open?repo=github.com/hanzoai/iam-sdk&ref=main&action=edit)
+
 The one-way TypeScript SDK for authenticating against **Hanzo IAM** — a
 standards-first OIDC provider served per-brand from a configurable origin:
 
