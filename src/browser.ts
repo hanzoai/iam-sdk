@@ -1208,6 +1208,7 @@ export {
   getSession,
   getUser,
   logout,
+  clearSession,
   getIam,
   getIamConfig,
   type IamSessionConfig,
