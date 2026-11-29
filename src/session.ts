@@ -39,6 +39,7 @@ import { IAM, type IAMConfig, type IAMUser, type IAMToken } from "./browser.js";
 
 let instance: IAM | null = null;
 let activeConfig: IamSessionConfig | null = null;
+let sessionStorageRef: Storage | null = null;
 
 /**
  * App-facing config. `issuer` is the brand IAM origin (e.g. "https://hanzo.id");
@@ -69,6 +70,14 @@ function defaultRedirect(): string {
   return `${origin}${DEFAULT_CALLBACK_PATH}`;
 }
 
+/** Safe post-login fallback: the app's own origin root, never a foreign host. */
+function safePostLoginFallback(): string {
+  if (typeof window !== "undefined" && window.location?.origin) {
+    return `${window.location.origin}/`;
+  }
+  return "/";
+}
+
 function toIAMConfig(c: IamSessionConfig): IAMConfig {
   return {
     serverUrl: c.issuer,
@@ -86,6 +95,7 @@ function toIAMConfig(c: IamSessionConfig): IAMConfig {
  */
 export function configureIam(config: IamSessionConfig): IAM {
   activeConfig = config;
+  sessionStorageRef = config.storage ?? (typeof sessionStorage !== "undefined" ? sessionStorage : null);
   instance = new IAM(toIAMConfig(config));
   return instance;
 }
@@ -122,8 +132,9 @@ const KEY_POST_LOGIN_REDIRECT = "hanzo_iam_post_login_redirect";
  * Stashes the post-login `redirect` so {@link handleCallback} can return it.
  */
 export async function startLogin(opts: StartLoginOptions = {}): Promise<void> {
-  if (opts.redirect && typeof sessionStorage !== "undefined") {
-    sessionStorage.setItem(KEY_POST_LOGIN_REDIRECT, opts.redirect);
+  const storage = sessionStorageRef ?? (typeof sessionStorage !== "undefined" ? sessionStorage : null);
+  if (opts.redirect && storage) {
+    storage.setItem(KEY_POST_LOGIN_REDIRECT, opts.redirect);
   }
   const additionalParams = opts.provider ? { provider: opts.provider } : undefined;
   await engine().signinRedirect({ additionalParams });
@@ -150,9 +161,13 @@ export async function getLoginUrl(opts: StartLoginOptions = {}): Promise<string>
 export async function handleCallback(callbackUrl?: string): Promise<{ token: IAMToken; redirect: string }> {
   const token = await engine().handleCallback(callbackUrl);
   let redirect = "/";
-  if (typeof sessionStorage !== "undefined") {
-    redirect = sessionStorage.getItem(KEY_POST_LOGIN_REDIRECT) ?? "/";
-    sessionStorage.removeItem(KEY_POST_LOGIN_REDIRECT);
+  const storage = sessionStorageRef ?? (typeof sessionStorage !== "undefined" ? sessionStorage : null);
+  if (storage) {
+    redirect = storage.getItem(KEY_POST_LOGIN_REDIRECT) ?? safePostLoginFallback();
+    storage.removeItem(KEY_POST_LOGIN_REDIRECT);
+  } else {
+    // No storage available — fall back to same-origin, never to hanzo.ai.
+    redirect = safePostLoginFallback();
   }
   return { token, redirect };
 }
@@ -183,10 +198,33 @@ export function getUser(): Promise<IAMUser | null> {
 
 /** RP-initiated logout + local token clear. */
 export function logout(): Promise<void> {
-  if (typeof sessionStorage !== "undefined") {
-    sessionStorage.removeItem(KEY_POST_LOGIN_REDIRECT);
+  const storage = sessionStorageRef ?? (typeof sessionStorage !== "undefined" ? sessionStorage : null);
+  if (storage) {
+    storage.removeItem(KEY_POST_LOGIN_REDIRECT);
   }
   return engine().logout();
+}
+
+/** Clear all local auth state for auth recovery (wipes tokens, PKCE state, post-login redirect). */
+export function clearSession(): void {
+  const storage = sessionStorageRef ?? (typeof sessionStorage !== "undefined" ? sessionStorage : null);
+  if (storage) {
+    storage.removeItem("hanzo_iam_access_token");
+    storage.removeItem("hanzo_iam_refresh_token");
+    storage.removeItem("hanzo_iam_id_token");
+    storage.removeItem("hanzo_iam_expires_at");
+    storage.removeItem("hanzo_iam_state");
+    storage.removeItem("hanzo_iam_code_verifier");
+    storage.removeItem(KEY_POST_LOGIN_REDIRECT);
+    // Also sweep per-attempt PKCE verifier slots
+    const keys = [];
+    for (let i = 0; i < storage.length; i++) {
+      const k = storage.key(i);
+      if (k && k.startsWith("hanzo_iam_")) keys.push(k);
+    }
+    for (const k of keys) storage.removeItem(k);
+  }
+  engine().clearTokens();
 }
 
 /** Escape hatch: the underlying configured {@link IAM} engine. */
