@@ -93,7 +93,7 @@ export interface IamContextValue {
   /** Handle OAuth callback — call on your /auth/callback route. */
   handleCallback: (callbackUrl?: string) => Promise<IAMToken>;
   /** Log out and clear all tokens. */
-  logout: () => void;
+  logout: () => Promise<void>;
   /** Last auth error, if any. */
   error: Error | null;
 }
@@ -304,19 +304,16 @@ export function IamProvider(props: IamProviderProps) {
     [sdk, completeAuth],
   );
 
-  const logout = useCallback(() => {
-    sdk.clearTokens();
+  const logout = useCallback(async () => {
+    // RP-initiated logout: terminates the server-side session, then clears local tokens.
+    await sdk.logout();
     setUser(null);
     setIsAuthenticated(false);
     setAccessToken(null);
     setError(null);
     if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
-    try {
-      localStorage.removeItem(STORAGE_ORG_KEY);
-      localStorage.removeItem(STORAGE_PROJECT_KEY);
-    } catch {
-      /* ok */
-    }
+    // Do NOT touch org/project keys here — that would surface the org picker.
+    // Only clear local session state.
     onAuthChange?.(false);
   }, [sdk, onAuthChange]);
 
