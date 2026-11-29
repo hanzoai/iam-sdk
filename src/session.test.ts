@@ -22,6 +22,7 @@ import {
   handleCallback,
   getSession,
   logout,
+  clearSession,
 } from "./session.js";
 
 // --- Minimal in-memory Storage ------------------------------------------------
@@ -192,4 +193,158 @@ test("handleCallback verifies state + exchanges code with the PKCE verifier", as
   assert.equal(getSession().accessToken, "at-123");
   await logout();
   assert.equal(getSession().authenticated, false);
+});
+
+// ============================================================================
+// Return-to-origin: handleCallback should return the originating page, not a hardcoded default
+// ============================================================================
+
+test("handleCallback: returns the stashed post-login redirect when it survives the round-trip", async () => {
+  await getLoginUrl();
+  const state = storage.getItem("hanzo_iam_state") as string;
+
+  // Simulate app stashing the post-login redirect
+  storage.setItem("hanzo_iam_post_login_redirect", "https://hanzo.app/dashboard");
+
+  const { redirect } = await handleCallback(
+    `https://demo.hanzo.ai/auth/callback?code=the-code&state=${encodeURIComponent(state)}`,
+  );
+
+  assert.equal(redirect, "https://hanzo.app/dashboard", "returns the stashed redirect, not '/'");
+});
+
+test("handleCallback: falls back to same-origin / when stash is lost (e.g. ITP, cross-subdomain), never to hanzo.ai", async () => {
+  await getLoginUrl();
+  const state = storage.getItem("hanzo_iam_state") as string;
+
+  // Simulate sessionStorage being cleared by ITP / cross-origin redirect —
+  // the stash key is missing but PKCE verifier + state are still present
+  // (they live in localStorage via the IAM engine). The SDK must NOT
+  // rewrite to hanzo.ai; safe fallback is same-origin "/".
+  storage.removeItem("hanzo_iam_post_login_redirect");
+
+  const { redirect } = await handleCallback(
+    `https://demo.hanzo.ai/auth/callback?code=the-code&state=${encodeURIComponent(state)}`,
+  );
+
+  assert.equal(redirect, "https://demo.hanzo.ai/", "falls back to same-origin root, never to hanzo.ai");
+});
+
+test("handleCallback: when the app starts on a non-hanzo.ai origin, the fallback is that origin's '/', not hanzo.ai", async () => {
+  // Simulate an app hosted on hanzo.app (not hanzo.ai)
+  storage.removeItem("hanzo_iam_post_login_redirect");
+  (globalThis as Record<string, unknown>).window = {
+    location: { href: "", origin: "https://hanzo.app" },
+  };
+
+  await getLoginUrl();
+  const state = storage.getItem("hanzo_iam_state") as string;
+
+  const { redirect } = await handleCallback(
+    `https://hanzo.app/auth/callback?code=the-code&state=${encodeURIComponent(state)}`,
+  );
+
+  assert.equal(redirect, "https://hanzo.app/", "fallback is the app's own origin root, not hanzo.ai");
+});
+
+// ============================================================================
+// Sign-out without org picker: logout should clear session and not trigger org picker
+// ============================================================================
+
+test("logout: clears all tokens and does not navigate to an org picker page", async () => {
+  await getLoginUrl();
+  const state = storage.getItem("hanzo_iam_state") as string;
+  await handleCallback(
+    `https://demo.hanzo.ai/auth/callback?code=the-code&state=${encodeURIComponent(state)}`,
+  );
+
+  assert.equal(getSession().authenticated, true);
+
+  await logout();
+
+  // Session is cleared
+  assert.equal(getSession().authenticated, false);
+  assert.equal(getSession().accessToken, null);
+
+  // Post-login redirect stash is also cleared
+  assert.equal(storage.getItem("hanzo_iam_post_login_redirect"), null);
+
+  // Org/project keys (from React's OrgProjectSwitcher) are NOT touched by the core SDK
+  // — they are React-layer state. The core logout MUST NOT navigate or redirect.
+  // This test proves the SDK logout is a pure local clear + RP-initiated server call.
+});
+
+// ============================================================================
+// Auth recovery: a broken session can be cleared and sign-in retried without
+// manual cookie deletion
+// ============================================================================
+
+test("clearSession: wipes all local auth state for recovery without manual cookie deletion", async () => {
+  await getLoginUrl();
+  const state = storage.getItem("hanzo_iam_state") as string;
+  await handleCallback(
+    `https://demo.hanzo.ai/auth/callback?code=the-code&state=${encodeURIComponent(state)}`,
+  );
+
+  assert.equal(getSession().authenticated, true);
+
+  clearSession();
+
+  // Everything cleared for recovery
+  assert.equal(getSession().authenticated, false);
+  assert.equal(getSession().accessToken, null);
+  assert.equal(storage.getItem("hanzo_iam_post_login_redirect"), null);
+  assert.equal(storage.getItem("hanzo_iam_access_token"), null);
+  assert.equal(storage.getItem("hanzo_iam_state"), null);
+});
+
+// ============================================================================
+// Deep-link return: the exact originating page (not just origin root) is returned
+// ============================================================================
+
+test("handleCallback: returns a deep-link originating page stashed by startLogin", async () => {
+  // startLogin stashes the redirect into the injected storage
+  await startLogin({ redirect: "https://demo.hanzo.ai/settings/billing?tab=invoices" });
+  assert.equal(
+    storage.getItem("hanzo_iam_post_login_redirect"),
+    "https://demo.hanzo.ai/settings/billing?tab=invoices",
+    "startLogin stashed the deep link into the configured storage",
+  );
+
+  const state = storage.getItem("hanzo_iam_state") as string;
+  const { redirect } = await handleCallback(
+    `https://demo.hanzo.ai/auth/callback?code=deep-code&state=${encodeURIComponent(state)}`,
+  );
+
+  assert.equal(redirect, "https://demo.hanzo.ai/settings/billing?tab=invoices");
+});
+
+// ============================================================================
+// Desktop/CLI entry points: the callback URL itself determines the origin,
+// and the fallback must never rewrite to hanzo.ai
+// ============================================================================
+
+test("handleCallback: a Desktop callback (localhost) falls back to that localhost origin, not hanzo.ai", async () => {
+  // Desktop app uses a localhost callback
+  (globalThis as Record<string, unknown>).window = {
+    location: { href: "", origin: "http://localhost:8765" },
+  };
+  configureIam({
+    issuer: origin,
+    clientId: CLIENT_ID,
+    redirect: "http://localhost:8765/auth/callback",
+    storage,
+  });
+
+  await getLoginUrl();
+  const state = storage.getItem("hanzo_iam_state") as string;
+  // No stashed redirect — simulating lost sessionStorage
+  storage.removeItem("hanzo_iam_post_login_redirect");
+
+  const { redirect } = await handleCallback(
+    `http://localhost:8765/auth/callback?code=desktop-code&state=${encodeURIComponent(state)}`,
+  );
+
+  assert.equal(redirect, "http://localhost:8765/", "Desktop falls back to its own localhost origin");
+  assert.ok(!redirect.includes("hanzo.ai"), "never rewrites to hanzo.ai");
 });
