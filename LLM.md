@@ -57,9 +57,11 @@ same canonical paths.
   SHA-256 (S256). `generateState` is the same 256-bit primitive.
 - **`validateToken` fails closed on audience.** `aud` must equal
   `clientId` → else `iam_audience_invalid`. Opt out only with
-  `config.allowMissingAudience === true`. No silent retry. Branches on
-  jose error *codes* (`ERR_JWT_EXPIRED`, `ERR_JWT_CLAIM_VALIDATION_FAILED`
-  + `claim === "aud"`), not message strings.
+  `config.allowMissingAudience === true`. No silent retry. The signature is
+  ML-DSA-65 only (`src/mldsa.ts`, `@noble/post-quantum`): JOSE `alg`
+  `"ML-DSA-65"`, a required `kid`, an AKP JWK (`pub` 1952 bytes), a
+  3309-byte signature. RS256, ES256, EdDSA, `none`, `MLDSA65` and RSA/EC
+  JWKs are refused.
 - **One name per thing.** Canonical = `Iam*` classes (`IamClient`,
   `IamApiError`, `IamContext`) + `hanzo_iam_` storage prefix + clean type
   names (`Config`, `User`, `Organization`, …). Exception: the NextAuth
@@ -162,8 +164,8 @@ imports — they use structural types so no framework is a dependency):
 ## Build / test
 
 - Node 26 + pnpm 9; the package needs Node ≥ 22.12, the first release that
-  `require()`s an ES module unflagged (jose 6 is ESM only, and the CJS build
-  requires it). `pnpm install` runs `prepare`, which is `pnpm build`.
+  `require()`s an ES module unflagged (`@noble/post-quantum` is ESM only, and the CJS
+  build requires it). `pnpm install` runs `prepare`, which is `pnpm build`.
 - `pnpm build` = `rm -rf dist && tsup && pnpm declarations`, each step
   chained with `&&`, so a failed or killed `tsc` fails the build.
   `pnpm dev` runs `tsup --watch`, which cleans nothing, and reruns

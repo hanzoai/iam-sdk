@@ -15,9 +15,6 @@ catalogs:
     '@types/react':
       specifier: 19.2.18
       version: 19.2.18
-    jose:
-      specifier: ^6.2.10
-      version: 6.2.12
     libphonenumber-js:
       specifier: ^1.13.12
       version: 1.13.13
@@ -41,9 +38,6 @@ importers:
       '@noble/post-quantum':
         specifier: ^0.8.0
         version: 0.8.0
-      jose:
-        specifier: 'catalog:'
-        version: 6.2.12
       libphonenumber-js:
         specifier: 'catalog:'
         version: 1.13.13
@@ -778,9 +772,6 @@ packages:
     engines: {node: ^8.16.0 || ^10.6.0 || >=11.0.0}
     os: [darwin]
 
-  jose@6.2.12:
-    resolution: {integrity: sha512-9NiFmJEex0sy2Dk58j2UGBSHgUs2ypF9eZSu4L6vjOX3Dp96Sw1F3uL+H+D1sx02jZZdzUT0HgvCy59CuvXcWw==}
-
   joycon@3.1.1:
     resolution: {integrity: sha512-34wB/Y7MW7bzjKRjUKTa46I2Z7eV62Rkhva+KkopW7Qvv/OSWBqvkSY7vusOPrNuZcUG3tApvdVgNB8POj3SPw==}
     engines: {node: '>=10'}
@@ -1428,8 +1419,6 @@ snapshots:
 
   fsevents@2.3.3:
     optional: true
-
-  jose@6.2.12: {}
 
   joycon@3.1.1: {}
 

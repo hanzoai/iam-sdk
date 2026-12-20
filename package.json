@@ -100,7 +100,6 @@
   },
   "dependencies": {
     "@noble/post-quantum": "^0.8.0",
-    "jose": "catalog:",
     "libphonenumber-js": "catalog:",
     "passport-oauth2": "catalog:"
   },

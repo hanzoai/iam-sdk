@@ -3,15 +3,16 @@ import assert from "node:assert/strict";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 
-import { exportJWK, generateKeyPair, SignJWT, type JWK } from "jose";
+import { generateKeyPairSync, sign as nodeSign } from "node:crypto";
 
 import { validateToken, clearJwksCache } from "./auth.js";
 import { newKey, sign } from "./mldsa.testing.js";
 
+// The one signing key. Every token below is ML-DSA-65.
 const pq = newKey("pq-key");
 
 // ---------------------------------------------------------------------------
-// A minimal IAM that serves OIDC discovery + JWKS and signs RS256 tokens.
+// A minimal IAM that serves OIDC discovery + JWKS and signs ML-DSA-65 tokens.
 // jwks_uri is pinned to the canonical /v1/iam/.well-known/jwks path so the
 // happy-path test also proves the SDK follows discovery to that endpoint.
 // ---------------------------------------------------------------------------
@@ -22,12 +23,10 @@ const JWKS_PATH = "/v1/iam/.well-known/jwks";
 
 let server: Server;
 let origin: string;
-let privateKey: CryptoKey;
-let publicJwk: JWK;
 let jwksHits = 0;
 // When true the JWKS serves the SAME key twice under one kid — a malformed but
-// real-world JWKS (identical cert collected from two owners). Exercises the
-// dedupe-by-kid fallback so a duplicate kid never hard-fails verification.
+// real-world JWKS (identical cert collected from two owners). A duplicate kid
+// must never hard-fail verification.
 let duplicateJwksKey = false;
 // Controls what the discovery endpoint returns, to exercise the canonical
 // JWKS fallback when discovery is unusable (the JWKS endpoint stays up):
@@ -36,11 +35,12 @@ let duplicateJwksKey = false;
 //   "html" — 200 text/html SPA catch-all (IAM's behavior for unknown paths)
 let discoveryMode: "ok" | "500" | "html" = "ok";
 
-before(async () => {
-  const kp = await generateKeyPair("RS256");
-  privateKey = kp.privateKey;
-  publicJwk = { ...(await exportJWK(kp.publicKey)), kid: "test-key", alg: "RS256", use: "sig" };
+// A classical key IAM would once have signed with, published beside the ML-DSA-65 key. No
+// token signed with it is accepted.
+const rsa = generateKeyPairSync("rsa", { modulusLength: 2048 });
+const rsaJwk = { ...rsa.publicKey.export({ format: "jwk" }), kid: "rsa-key", alg: "RS256", use: "sig" };
 
+before(async () => {
   server = createServer((req, res) => {
     const url = new URL(req.url ?? "/", origin);
     if (url.pathname === "/.well-known/openid-configuration") {
@@ -70,7 +70,7 @@ before(async () => {
     if (url.pathname === JWKS_PATH) {
       jwksHits++;
       res.setHeader("Content-Type", "application/json");
-      const keys = [...(duplicateJwksKey ? [publicJwk, publicJwk] : [publicJwk]), pq.jwk];
+      const keys = [rsaJwk, ...(duplicateJwksKey ? [pq.jwk, pq.jwk] : [pq.jwk])];
       res.end(JSON.stringify({ keys }));
       return;
     }
@@ -95,14 +95,15 @@ async function mint(opts: {
   expSecondsFromNow?: number;
 }): Promise<string> {
   const now = Math.floor(Date.now() / 1000);
-  const jwt = new SignJWT({ email: opts.email, owner: opts.owner })
-    .setProtectedHeader({ alg: "RS256", kid: "test-key" })
-    .setIssuer(origin + ISSUER_PATH)
-    .setSubject(opts.sub ?? "acme/alice")
-    .setIssuedAt(now)
-    .setExpirationTime(now + (opts.expSecondsFromNow ?? 3600));
-  if (opts.aud !== undefined) jwt.setAudience(opts.aud);
-  return jwt.sign(privateKey);
+  return sign(pq, {
+    iss: origin + ISSUER_PATH,
+    sub: opts.sub ?? "acme/alice",
+    iat: now,
+    exp: now + (opts.expSecondsFromNow ?? 3600),
+    email: opts.email,
+    owner: opts.owner,
+    aud: opts.aud,
+  });
 }
 
 function cfg(extra?: Record<string, unknown>) {
@@ -170,14 +171,13 @@ test("allowMissingAudience=true still verifies signature (tampered token fails)"
   if (!result.ok) assert.equal(result.reason, "iam_signature_invalid");
 });
 
-test("duplicate kid in JWKS still verifies (dedupe-by-kid fallback)", async () => {
+test("duplicate kid in JWKS still verifies", async () => {
   clearJwksCache();
   duplicateJwksKey = true;
   try {
     const token = await mint({ aud: CLIENT_ID, email: "alice@acme.com", sub: "acme/alice" });
     const result = await validateToken(token, cfg());
-    // Without the fallback jose throws JWKSMultipleMatchingKeys →
-    // iam_signature_invalid; with it the deduped local set verifies cleanly.
+    // Both entries share the kid; the signature verifies against one of them.
     assert.equal(result.ok, true);
     if (result.ok) assert.equal(result.userId, "acme/alice");
   } finally {
@@ -186,7 +186,7 @@ test("duplicate kid in JWKS still verifies (dedupe-by-kid fallback)", async () =
   }
 });
 
-test("duplicate kid + tampered token still FAILS (dedupe is not a bypass)", async () => {
+test("duplicate kid + tampered token still FAILS", async () => {
   clearJwksCache();
   duplicateJwksKey = true;
   try {
@@ -305,6 +305,24 @@ test("ML-DSA-65 token from another key, tampered, or mis-sized FAILS", async () 
     sign(pq, pqClaims(), { kid: "unpublished" }),
     sign(pq, pqClaims(), { alg: "MLDSA65" }),
     sign(pq, pqClaims(), { alg: "none" }),
+  ]) {
+    assert.equal(await reason(token), "iam_signature_invalid");
+  }
+});
+
+test("RS256, ES256 and EdDSA tokens are refused, even with the RSA JWK published", async () => {
+  const b64u = (v: Buffer | object) =>
+    (Buffer.isBuffer(v) ? v : Buffer.from(JSON.stringify(v))).toString("base64url");
+  const classical = (alg: string, kid: string, signer: (input: Buffer) => Buffer) => {
+    const input = `${b64u({ alg, kid, typ: "JWT" })}.${b64u(pqClaims())}`;
+    return `${input}.${b64u(signer(Buffer.from(input)))}`;
+  };
+  const ec = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const ed = generateKeyPairSync("ed25519");
+  for (const token of [
+    classical("RS256", "rsa-key", (i) => nodeSign("sha256", i, rsa.privateKey)),
+    classical("ES256", "ec-key", (i) => nodeSign("sha256", i, { key: ec.privateKey, dsaEncoding: "ieee-p1363" })),
+    classical("EdDSA", "ed-key", (i) => nodeSign(null, i, ed.privateKey)),
   ]) {
     assert.equal(await reason(token), "iam_signature_invalid");
   }

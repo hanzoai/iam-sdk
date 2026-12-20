@@ -401,7 +401,7 @@ isValidEmail("user@example.com"); // true
 | `@hanzo/iam/validation` | `isValidPhone`, `isValidEmail` |
 
 Bare `@hanzo/iam` is one build for a browser bundle, a Worker and Node. It
-imports nothing but `jose`, so every name in its row resolves in each of them.
+imports nothing but `@noble/post-quantum`, so every name in its row resolves in each of them.
 `@hanzo/iam/browser` is the browser half alone, without `IamClient` or
 `validateToken`.
 
