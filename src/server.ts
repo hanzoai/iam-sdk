@@ -90,13 +90,18 @@ function readHeader(req: HeaderCarrier, name: string): string | undefined {
   return value;
 }
 
+/** RFC 6265 trims space and tab around a cookie pair. `String.prototype.trim` trims
+ * every Unicode space too, so a sibling-set cookie named "\u2000__Host-..." would read
+ * as the real name and shadow it or splice a piece into it. */
+const trimAscii = (s: string): string => s.replace(/^[ \t]+|[ \t]+$/g, "");
+
 /** The first non-empty value the Cookie header carries under `name`. A later
  * duplicate is what a sibling host appends, so it never wins. */
 function firstCookie(header: string, name: string): string {
   for (const part of header.split(";")) {
     const eq = part.indexOf("=");
-    if (eq === -1 || part.slice(0, eq).trim() !== name) continue;
-    const value = part.slice(eq + 1).trim().replace(/^"+|"+$/g, "");
+    if (eq === -1 || trimAscii(part.slice(0, eq)) !== name) continue;
+    const value = trimAscii(part.slice(eq + 1)).replace(/^"+|"+$/g, "");
     if (value) return value;
   }
   return "";
