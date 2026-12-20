@@ -38,8 +38,17 @@
 import type { Config, JwtClaims } from "./types.js";
 import { validateToken } from "./auth.js";
 
-/** Canonical cookie name carrying the IAM access token for SSR. */
-export const SESSION_COOKIE = "hanzo_iam_access_token";
+/**
+ * Canonical cookie name carrying the IAM access token for SSR. An ML-DSA-65
+ * token is about 5 KB, past the 4096 bytes a browser keeps per cookie, so the
+ * writer stores it in pieces named `name`, `name.1`, `name.2` ... and the reader
+ * joins them. Only a `__Host-` name is joined: a browser refuses a Domain on
+ * that prefix, so a sibling host cannot add a piece to a session it does not own.
+ */
+export const SESSION_COOKIE = "__Host-hanzo_iam_token";
+
+const HOST_PREFIX = "__Host-";
+const MAX_PIECES = 8;
 
 /** The authenticated identity resolved from a verified IAM token. */
 export interface ServerSession {
@@ -81,16 +90,28 @@ function readHeader(req: HeaderCarrier, name: string): string | undefined {
   return value;
 }
 
-function parseCookie(header: string | undefined, name: string): string | undefined {
-  if (!header) return undefined;
+/** The first non-empty value the Cookie header carries under `name`. A later
+ * duplicate is what a sibling host appends, so it never wins. */
+function firstCookie(header: string, name: string): string {
   for (const part of header.split(";")) {
     const eq = part.indexOf("=");
-    if (eq === -1) continue;
-    if (part.slice(0, eq).trim() === name) {
-      return decodeURIComponent(part.slice(eq + 1).trim());
-    }
+    if (eq === -1 || part.slice(0, eq).trim() !== name) continue;
+    const value = part.slice(eq + 1).trim().replace(/^"+|"+$/g, "");
+    if (value) return value;
   }
-  return undefined;
+  return "";
+}
+
+function parseCookie(header: string | undefined, name: string): string | undefined {
+  if (!header) return undefined;
+  let token = firstCookie(header, name);
+  if (!token) return undefined;
+  for (let i = 1; name.startsWith(HOST_PREFIX) && i < MAX_PIECES; i++) {
+    const next = firstCookie(header, `${name}.${i}`);
+    if (!next) break;
+    token += next;
+  }
+  return token;
 }
 
 /**

@@ -106,7 +106,9 @@ imports — they use structural types so no framework is a dependency):
 
 - `src/server.ts` — framework-agnostic SSR helper. `getServerSession(req,
   config, opts?)` → `{ userId, owner, email?, claims } | null`. Reads
-  `Authorization: Bearer …` then the `hanzo_iam_access_token` cookie.
+  `Authorization: Bearer …` then the `__Host-hanzo_iam_token` cookie, joined
+  from its `.1`, `.2` ... pieces (a token is about 5 KB; a browser keeps 4096
+  bytes per cookie).
   `withSession(config, handler, opts?)` guards a Web-`Response` route.
   Header reader duck-types both Web `Request` (`headers.get`) and Node
   `IncomingMessage` (headers record).

@@ -7,6 +7,7 @@ import { generateKeyPairSync, sign as nodeSign } from "node:crypto";
 
 import { validateToken, clearJwksCache } from "./auth.js";
 import { newKey, sign } from "./mldsa.testing.js";
+import { getBearerToken, getServerSession, SESSION_COOKIE } from "./server.js";
 
 // The one signing key. Every token below is ML-DSA-65.
 const pq = newKey("pq-key");
@@ -326,4 +327,37 @@ test("RS256, ES256 and EdDSA tokens are refused, even with the RSA JWK published
   ]) {
     assert.equal(await reason(token), "iam_signature_invalid");
   }
+});
+
+// --- a ~5.3 KB token rides in __Host- cookie pieces, and verifies whole -----
+
+// The pieces a server writes for a token too long for one cookie: 3600 bytes
+// each under name, name.1, name.2 ... (hanzo.ai/authz edge.Cookies).
+function cookiePieces(name: string, token: string): string[] {
+  const out: string[] = [];
+  for (let i = 0; i * 3600 < token.length; i++) {
+    out.push(`${i === 0 ? name : `${name}.${i}`}=${token.slice(i * 3600, (i + 1) * 3600)}`);
+  }
+  return out;
+}
+
+test("getServerSession: a 5.3 KB token stored in cookie pieces is joined whole and verified", async () => {
+  clearJwksCache();
+  const now = Math.floor(Date.now() / 1000);
+  const token = sign(pq, {
+    iss: origin + ISSUER_PATH,
+    sub: "acme/alice",
+    aud: CLIENT_ID,
+    iat: now,
+    exp: now + 3600,
+    note: "x".repeat(600),
+  });
+  assert.ok(token.length >= 5300 && token.length < 5900, `token is ${token.length} bytes`);
+  const pieces = cookiePieces(SESSION_COOKIE, token);
+  assert.equal(pieces.length, 2);
+  const req = (jar: string[]) => new Request("https://app/x", { headers: { cookie: jar.join("; ") } });
+
+  assert.equal(getBearerToken(req(pieces)), token);
+  assert.equal((await getServerSession(req([...pieces].reverse()), cfg()))?.userId, "acme/alice");
+  assert.equal(await getServerSession(req(pieces.slice(0, 1)), cfg()), null, "the head alone is no session");
 });
