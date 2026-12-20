@@ -92,8 +92,8 @@ export const POST = withSession(iam, (req, session) =>
 
 `getServerSession(req, config, options?)` returns
 `{ userId, owner, email?, claims } | null`. It reads `Authorization:
-Bearer …` first, then the `hanzo_iam_access_token` cookie (override with
-`options.cookieName`).
+Bearer …` first, then the `__Host-hanzo_iam_token` cookie, joined from its
+`.1`, `.2` … pieces (override with `options.cookieName`).
 
 ### JWT validation — `@hanzo/iam` (or `@hanzo/iam/auth`)
 

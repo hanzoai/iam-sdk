@@ -201,7 +201,7 @@ test("server subpath yields getServerSession in both formats", async () => {
   const cjs = require(distPath("server.cjs"));
   assert.equal(typeof esm.getServerSession, "function");
   assert.equal(typeof cjs.getServerSession, "function");
-  assert.equal(esm.SESSION_COOKIE, "hanzo_iam_access_token");
+  assert.equal(esm.SESSION_COOKIE, "__Host-hanzo_iam_token");
 });
 
 test("no billing artifact is shipped", async () => {

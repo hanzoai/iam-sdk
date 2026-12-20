@@ -41,6 +41,49 @@ test("custom cookie name is honored", () => {
   assert.equal(getBearerToken(req, { cookieName: "my_session" }), "xyz.tok");
 });
 
+// --- an ML-DSA-65 token spans cookies: name, name.1, name.2 ... joined in order ---
+
+const PIECES = (name: string, parts: string[]) =>
+  parts.map((v, i) => `${i === 0 ? name : `${name}.${i}`}=${v}`);
+
+test("joins the pieces of a __Host- cookie in name order, whatever the header order", () => {
+  const jar = PIECES(SESSION_COOKIE, ["aaa", "bbb", "ccc"]).reverse().join("; ");
+  assert.equal(getBearerToken({ headers: { cookie: jar } }), "aaabbbccc");
+});
+
+test("the first value of a duplicate name wins, for the head and for a piece", () => {
+  const jar = [
+    `${SESSION_COOKIE}=real`,
+    `${SESSION_COOKIE}.1=tail`,
+    `${SESSION_COOKIE}=attacker`,
+    `${SESSION_COOKIE}.1=attacker`,
+  ].join("; ");
+  assert.equal(getBearerToken({ headers: { cookie: jar } }), "realtail");
+});
+
+test("stops at the first missing piece", () => {
+  const jar = [`${SESSION_COOKIE}=a`, `${SESSION_COOKIE}.1=b`, `${SESSION_COOKIE}.3=d`].join("; ");
+  assert.equal(getBearerToken({ headers: { cookie: jar } }), "ab");
+});
+
+test("joins at most eight pieces", () => {
+  const jar = PIECES(SESSION_COOKIE, ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]).join("; ");
+  assert.equal(getBearerToken({ headers: { cookie: jar } }), "01234567");
+});
+
+test("a piece with no head is no token", () => {
+  assert.equal(getBearerToken({ headers: { cookie: `${SESSION_COOKIE}.1=b` } }), undefined);
+});
+
+test("a name without the __Host- prefix is read as one piece", () => {
+  const jar = ["my_session=a", "my_session.1=b"].join("; ");
+  assert.equal(getBearerToken({ headers: { cookie: jar } }, { cookieName: "my_session" }), "a");
+});
+
+test("the retired cookie name is not read", () => {
+  assert.equal(getBearerToken({ headers: { cookie: "hanzo_iam_access_token=old.tok.val" } }), undefined);
+});
+
 test("returns undefined when neither header nor cookie present", () => {
   assert.equal(getBearerToken(new Request("https://app/x")), undefined);
   assert.equal(getBearerToken({ headers: {} }), undefined);
