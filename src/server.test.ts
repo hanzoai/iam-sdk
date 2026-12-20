@@ -105,3 +105,34 @@ test("getServerSession returns null for a malformed token (cannot verify)", asyn
   });
   assert.equal(session, null);
 });
+
+// --- lookalike spaces: only ASCII space and tab are trimmed around a pair ---
+
+const LOOKALIKES = ["\u0085", "\u00a0", "\u2000", "\u3000", "\u205f", "\ufeff"];
+const jarOf = (...pairs: string[]) => ({ headers: { cookie: pairs.join("; ") } });
+
+test("a cookie name led or trailed by a Unicode space is not the session cookie", () => {
+  for (const l of LOOKALIKES) {
+    const at = JSON.stringify(l);
+    assert.equal(getBearerToken(jarOf(`${l}${SESSION_COOKIE}=evil`)), undefined, at);
+    assert.equal(getBearerToken(jarOf(`${SESSION_COOKIE}${l}=evil`)), undefined, at);
+    assert.equal(getBearerToken(jarOf(`${SESSION_COOKIE}=real`, `${l}${SESSION_COOKIE}=evil`)), "real", at);
+    assert.equal(getBearerToken(jarOf(`${l}${SESSION_COOKIE}=evil`, `${SESSION_COOKIE}=real`)), "real", at);
+  }
+});
+
+test("a lookalike piece is not spliced onto the real token", () => {
+  for (const l of LOOKALIKES) {
+    const at = JSON.stringify(l);
+    assert.equal(getBearerToken(jarOf(`${SESSION_COOKIE}=real`, `${l}${SESSION_COOKIE}.1=evil`)), "real", at);
+    assert.equal(
+      getBearerToken(jarOf(`${SESSION_COOKIE}=real`, `${SESSION_COOKIE}.1=more`, `${l}${SESSION_COOKIE}.2=evil`)),
+      "realmore",
+      at,
+    );
+  }
+});
+
+test("space and tab around a pair are trimmed", () => {
+  assert.equal(getBearerToken(jarOf("x=1", `  ${SESSION_COOKIE}=real\t`, "y=2")), "real");
+});
