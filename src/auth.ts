@@ -50,13 +50,18 @@ function getJwksKeySet(jwksUri: string): ReturnType<typeof createRemoteJWKSet> {
 // `JWKSMultipleMatchingKeys`, which would hard-fail verification of EVERY token
 // signed with that kid. We dedupe by kid and verify against a local set so a
 // malformed-but-harmless JWKS never breaks login. Cached per jwksUri.
-const localJwksSets = new Map<string, ReturnType<typeof createLocalJWKSet>>();
+const localJwksSets = new Map<
+  string,
+  { keySet: ReturnType<typeof createLocalJWKSet>; fetchedAt: number }
+>();
 
 async function getDedupedLocalKeySet(
   jwksUri: string,
 ): Promise<ReturnType<typeof createLocalJWKSet>> {
   const cached = localJwksSets.get(jwksUri);
-  if (cached) return cached;
+  // Held for one TTL, never longer, and never served past a failed refetch: a key
+  // the publisher removed must stop verifying.
+  if (cached && Date.now() - cached.fetchedAt < KEYS_TTL_MS) return cached.keySet;
 
   const res = await fetch(jwksUri, { headers: { Accept: "application/json" } });
   if (!res.ok) throw new Error(`JWKS fetch failed: ${res.status}`);
@@ -71,35 +76,70 @@ async function getDedupedLocalKeySet(
   });
 
   const keySet = createLocalJWKSet({ keys });
-  localJwksSets.set(jwksUri, keySet);
+  localJwksSets.set(jwksUri, { keySet, fetchedAt: Date.now() });
   return keySet;
 }
 
-// ML-DSA-65 keys the JWKS publishes, by kid. Refetched past the TTL, and once per
-// cooldown for a kid it does not hold (a rotation). A failed refresh keeps serving
-// the keys already held; with none held it throws.
+// The ML-DSA-65 keys a JWKS publishes, by kid. The set is refetched past the TTL and
+// when it does not hold the kid asked for (a rotation), each at most once per
+// refetch floor whether the last fetch succeeded or failed, and one fetch at a
+// time: a caller that finds a fetch running serves the set it holds, or waits for
+// the fetch when it holds none. A failed fetch keeps the set already held, but a
+// set older than max(4 x TTL, 1 h) is not served, so a key the publisher removed
+// stops verifying even while the publisher is down.
 const KEYS_TTL_MS = 10 * 60 * 1000;
-const KEYS_COOLDOWN_MS = 30 * 1000;
-const published = new Map<string, { keys: Map<string, Uint8Array[]>; fetchedAt: number }>();
+const KEYS_REFETCH_FLOOR_MS = 10 * 1000;
+const KEYS_MAX_STALE_MS = Math.max(4 * KEYS_TTL_MS, 60 * 60 * 1000);
+
+interface Published {
+  keys?: Map<string, Uint8Array[]>;
+  /** The last fetch that succeeded. */
+  fetchedAt: number;
+  /** The last fetch that finished, whether or not it succeeded. */
+  triedAt: number;
+  inflight?: Promise<void>;
+}
+
+const published = new Map<string, Published>();
+
+async function fetchKeys(jwksUri: string): Promise<Map<string, Uint8Array[]>> {
+  const res = await fetch(jwksUri, {
+    headers: { Accept: "application/json" },
+    signal: AbortSignal.timeout(8_000),
+  });
+  if (!res.ok) throw new Error(`JWKS fetch failed: ${res.status}`);
+  return indexKeys(await res.json());
+}
 
 function keysOf(jwksUri: string): Keys {
   return async (kid) => {
+    if (!kid) return [];
     let held = published.get(jwksUri);
-    const age = held ? Date.now() - held.fetchedAt : Infinity;
-    if (!held || age >= KEYS_TTL_MS || (!held.keys.has(kid) && age >= KEYS_COOLDOWN_MS)) {
-      try {
-        const res = await fetch(jwksUri, {
-          headers: { Accept: "application/json" },
-          signal: AbortSignal.timeout(8_000),
-        });
-        if (!res.ok) throw new Error(`JWKS fetch failed: ${res.status}`);
-        held = { keys: indexKeys(await res.json()), fetchedAt: Date.now() };
-        published.set(jwksUri, held);
-      } catch (err) {
-        if (!held) throw err;
-      }
+    if (!held) {
+      held = { fetchedAt: 0, triedAt: -Infinity };
+      published.set(jwksUri, held);
     }
-    return held.keys.get(kid) ?? [];
+    const entry = held;
+    const now = Date.now();
+    const due = !entry.keys || now - entry.fetchedAt >= KEYS_TTL_MS || !entry.keys.has(kid);
+    let started = false;
+    if (due && !entry.inflight && now - entry.triedAt >= KEYS_REFETCH_FLOOR_MS) {
+      started = true;
+      // A failed fetch keeps the set held; the floor still starts.
+      entry.inflight = fetchKeys(jwksUri)
+        .then((keys) => {
+          entry.keys = keys;
+          entry.fetchedAt = Date.now();
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          entry.triedAt = Date.now();
+          entry.inflight = undefined;
+        });
+    }
+    if (entry.inflight && (started || !entry.keys)) await entry.inflight;
+    if (!entry.keys || Date.now() - entry.fetchedAt >= KEYS_MAX_STALE_MS) return [];
+    return entry.keys.get(kid) ?? [];
   };
 }
 
