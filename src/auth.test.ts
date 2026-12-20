@@ -6,6 +6,9 @@ import type { AddressInfo } from "node:net";
 import { exportJWK, generateKeyPair, SignJWT, type JWK } from "jose";
 
 import { validateToken, clearJwksCache } from "./auth.js";
+import { newKey, sign } from "./mldsa.testing.js";
+
+const pq = newKey("pq-key");
 
 // ---------------------------------------------------------------------------
 // A minimal IAM that serves OIDC discovery + JWKS and signs RS256 tokens.
@@ -67,7 +70,7 @@ before(async () => {
     if (url.pathname === JWKS_PATH) {
       jwksHits++;
       res.setHeader("Content-Type", "application/json");
-      const keys = duplicateJwksKey ? [publicJwk, publicJwk] : [publicJwk];
+      const keys = [...(duplicateJwksKey ? [publicJwk, publicJwk] : [publicJwk]), pq.jwk];
       res.end(JSON.stringify({ keys }));
       return;
     }
@@ -243,5 +246,66 @@ test("fallback still verifies signature — tampered token FAILS even via canoni
   } finally {
     discoveryMode = "ok";
     clearJwksCache();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// ML-DSA-65: the signature IAM issues
+// ---------------------------------------------------------------------------
+
+function pqClaims(extra: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    iss: origin + ISSUER_PATH,
+    sub: "acme/alice",
+    aud: CLIENT_ID,
+    email: "alice@acme.com",
+    exp: Math.floor(Date.now() / 1000) + 3600,
+    ...extra,
+  };
+}
+
+async function reason(token: string, extra?: Record<string, unknown>): Promise<string> {
+  clearJwksCache();
+  const result = await validateToken(token, cfg(extra));
+  return result.ok ? "accepted" : result.reason;
+}
+
+test("ML-DSA-65 token verifies through the published AKP key", async () => {
+  clearJwksCache();
+  const result = await validateToken(sign(pq, pqClaims()), cfg());
+  assert.equal(result.ok, true);
+  if (result.ok) {
+    assert.equal(result.userId, "acme/alice");
+    assert.equal(result.owner, "acme");
+    assert.equal(result.email, "alice@acme.com");
+  }
+});
+
+test("ML-DSA-65 claims are enforced: exp, iss, aud", async () => {
+  const past = Math.floor(Date.now() / 1000) - 120;
+  assert.equal(await reason(sign(pq, pqClaims({ exp: past }))), "iam_token_expired");
+  assert.equal(await reason(sign(pq, pqClaims({ exp: undefined }))), "iam_signature_invalid");
+  assert.equal(await reason(sign(pq, pqClaims({ iss: "https://evil.example" }))), "iam_signature_invalid");
+  assert.equal(await reason(sign(pq, pqClaims({ aud: "some-other-client" }))), "iam_audience_invalid");
+  assert.equal(await reason(sign(pq, pqClaims({ aud: undefined }))), "iam_audience_invalid");
+  assert.equal(await reason(sign(pq, pqClaims({ aud: undefined })), { allowMissingAudience: true }), "accepted");
+});
+
+test("ML-DSA-65 token from another key, tampered, or mis-sized FAILS", async () => {
+  const good = sign(pq, pqClaims());
+  const [head, body, sig] = good.split(".") as [string, string, string];
+  const forged = `${head}.${Buffer.from(JSON.stringify(pqClaims({ sub: "admin/root" }))).toString("base64url")}.${sig}`;
+  for (const token of [
+    sign(newKey("pq-key"), pqClaims()),
+    forged,
+    `${head}.${body}.${sig.slice(0, -4)}`,
+    `${head}.${body}.${sig}AAAA`,
+    sign(pq, pqClaims(), {}, new TextEncoder().encode("x")),
+    sign(pq, pqClaims(), { kid: undefined }),
+    sign(pq, pqClaims(), { kid: "unpublished" }),
+    sign(pq, pqClaims(), { alg: "MLDSA65" }),
+    sign(pq, pqClaims(), { alg: "none" }),
+  ]) {
+    assert.equal(await reason(token), "iam_signature_invalid");
   }
 });

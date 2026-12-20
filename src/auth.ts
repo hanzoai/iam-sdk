@@ -25,6 +25,7 @@ import {
   type JWTPayload,
 } from "jose";
 import type { Config, AuthResult, JwtClaims } from "./types.js";
+import { ALG, headerAlg, indexKeys, verify, type Keys } from "./mldsa.js";
 import { OIDC_PATHS, iamUrl, trimServerUrl } from "./paths.js";
 
 // ---------------------------------------------------------------------------
@@ -74,10 +75,61 @@ async function getDedupedLocalKeySet(
   return keySet;
 }
 
+// ML-DSA-65 keys the JWKS publishes, by kid. Refetched past the TTL, and once per
+// cooldown for a kid it does not hold (a rotation). A failed refresh keeps serving
+// the keys already held; with none held it throws.
+const KEYS_TTL_MS = 10 * 60 * 1000;
+const KEYS_COOLDOWN_MS = 30 * 1000;
+const published = new Map<string, { keys: Map<string, Uint8Array[]>; fetchedAt: number }>();
+
+function keysOf(jwksUri: string): Keys {
+  return async (kid) => {
+    let held = published.get(jwksUri);
+    const age = held ? Date.now() - held.fetchedAt : Infinity;
+    if (!held || age >= KEYS_TTL_MS || (!held.keys.has(kid) && age >= KEYS_COOLDOWN_MS)) {
+      try {
+        const res = await fetch(jwksUri, {
+          headers: { Accept: "application/json" },
+          signal: AbortSignal.timeout(8_000),
+        });
+        if (!res.ok) throw new Error(`JWKS fetch failed: ${res.status}`);
+        held = { keys: indexKeys(await res.json()), fetchedAt: Date.now() };
+        published.set(jwksUri, held);
+      } catch (err) {
+        if (!held) throw err;
+      }
+    }
+    return held.keys.get(kid) ?? [];
+  };
+}
+
+const CLOCK_TOLERANCE_S = 30;
+
+/** The reason an ML-DSA-65 token's claims are refused, or undefined when they hold. */
+function refusal(
+  payload: Record<string, unknown>,
+  issuer: string,
+  audience: string | undefined,
+): string | undefined {
+  const now = Date.now() / 1000;
+  const { exp, nbf, iss, aud } = payload;
+  if (typeof exp !== "number") return "iam_signature_invalid";
+  if (exp <= now - CLOCK_TOLERANCE_S) return "iam_token_expired";
+  if (nbf !== undefined && (typeof nbf !== "number" || nbf > now + CLOCK_TOLERANCE_S)) {
+    return "iam_signature_invalid";
+  }
+  if (iss !== issuer) return "iam_signature_invalid";
+  if (audience !== undefined && !(aud === audience || (Array.isArray(aud) && aud.includes(audience)))) {
+    return "iam_audience_invalid";
+  }
+  return undefined;
+}
+
 /** Clear cached JWKS key sets (useful for testing or key rotation). */
 export function clearJwksCache(): void {
   jwksSets.clear();
   localJwksSets.clear();
+  published.clear();
 }
 
 // ---------------------------------------------------------------------------
@@ -183,46 +235,58 @@ export async function validateToken(
     }
   }
 
-  const keySet = getJwksKeySet(jwksUri);
-  const verifyOptions = {
-    issuer,
-    // Skip aud verification only when explicitly allowed; otherwise
-    // pin to the client id. No silent fall-through on mismatch.
-    ...(config.allowMissingAudience ? {} : { audience: config.clientId }),
-    clockTolerance: 30, // 30s clock skew
-  };
+  const audience = config.allowMissingAudience ? undefined : config.clientId;
 
   let payload: JWTPayload;
-  try {
-    let result;
+  if (headerAlg(token) === ALG) {
     try {
-      result = await jwtVerify(token, keySet, verifyOptions);
-    } catch (err) {
-      // A JWKS that lists the token's kid more than once makes jose's remote
-      // set ambiguous (`JWKSMultipleMatchingKeys`). Retry ONCE against a local
-      // set deduped by kid — the only key for that kid then verifies cleanly.
-      // Any other error propagates to the mapping below unchanged.
-      if ((err as { code?: string }).code === "ERR_JWKS_MULTIPLE_MATCHING_KEYS") {
-        const localSet = await getDedupedLocalKeySet(jwksUri);
-        result = await jwtVerify(token, localSet, verifyOptions);
-      } else {
-        throw err;
+      payload = (await verify(token, keysOf(jwksUri))) as JWTPayload;
+    } catch {
+      return { ok: false, reason: "iam_signature_invalid" };
+    }
+    const refused = refusal(payload, issuer, audience);
+    if (refused) return { ok: false, reason: refused };
+  } else {
+    const keySet = getJwksKeySet(jwksUri);
+    const verifyOptions = {
+      issuer,
+      // Skip aud verification only when explicitly allowed; otherwise
+      // pin to the client id. No silent fall-through on mismatch.
+      ...(audience === undefined ? {} : { audience }),
+      clockTolerance: CLOCK_TOLERANCE_S,
+    };
+
+    try {
+      let result;
+      try {
+        result = await jwtVerify(token, keySet, verifyOptions);
+      } catch (err) {
+        // A JWKS that lists the token's kid more than once makes jose's remote
+        // set ambiguous (`JWKSMultipleMatchingKeys`). Retry ONCE against a local
+        // set deduped by kid — the only key for that kid then verifies cleanly.
+        // Any other error propagates to the mapping below unchanged.
+        if ((err as { code?: string }).code === "ERR_JWKS_MULTIPLE_MATCHING_KEYS") {
+          const localSet = await getDedupedLocalKeySet(jwksUri);
+          result = await jwtVerify(token, localSet, verifyOptions);
+        } else {
+          throw err;
+        }
       }
+      payload = result.payload;
+    } catch (err) {
+      // Branch on jose's typed error codes, not message strings.
+      // jose v6: ERR_JWT_EXPIRED for `exp`; ERR_JWT_CLAIM_VALIDATION_FAILED
+      // with `claim === "aud"` for an audience mismatch.
+      const code = (err as { code?: string }).code;
+      const claim = (err as { claim?: string }).claim;
+      if (code === "ERR_JWT_EXPIRED") {
+        return { ok: false, reason: "iam_token_expired" };
+      }
+      if (code === "ERR_JWT_CLAIM_VALIDATION_FAILED" && claim === "aud") {
+        return { ok: false, reason: "iam_audience_invalid" };
+      }
+      return { ok: false, reason: "iam_signature_invalid" };
     }
-    payload = result.payload;
-  } catch (err) {
-    // Branch on jose's typed error codes, not message strings.
-    // jose v6: ERR_JWT_EXPIRED for `exp`; ERR_JWT_CLAIM_VALIDATION_FAILED
-    // with `claim === "aud"` for an audience mismatch.
-    const code = (err as { code?: string }).code;
-    const claim = (err as { claim?: string }).claim;
-    if (code === "ERR_JWT_EXPIRED") {
-      return { ok: false, reason: "iam_token_expired" };
-    }
-    if (code === "ERR_JWT_CLAIM_VALIDATION_FAILED" && claim === "aud") {
-      return { ok: false, reason: "iam_audience_invalid" };
-    }
-    return { ok: false, reason: "iam_signature_invalid" };
   }
 
   const claims = payload as unknown as JwtClaims;
