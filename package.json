@@ -134,11 +134,11 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/hanzoai/iam-sdk"
+    "url": "https://git.hanzo.ai/hanzoai/iam-sdk"
   },
   "homepage": "https://docs.hanzo.ai/services/iam/sdk",
   "bugs": {
-    "url": "https://github.com/hanzoai/iam-sdk/issues"
+    "url": "https://git.hanzo.ai/hanzoai/iam-sdk/issues"
   },
   "author": "Hanzo AI <engineering@hanzo.ai>",
   "engines": {

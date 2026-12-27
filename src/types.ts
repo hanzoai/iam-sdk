@@ -46,6 +46,12 @@ export type Config = {
    * actually minted with so the issuer check matches.
    */
   issuer?: string;
+  /**
+   * Optional Pure-PQ ZAP endpoint for in-cluster or binary RPC IAM callers
+   * (e.g. `zap+pq://iam.hanzo.svc:9653` or `https://zap.hanzo.ai/v1/zap`).
+   * Browser OIDC flows always use the public HTTPS `serverUrl`.
+   */
+  zapEndpoint?: string;
 };
 
 // ---------------------------------------------------------------------------
