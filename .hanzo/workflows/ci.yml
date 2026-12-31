@@ -1,4 +1,4 @@
-# Checks for main and for every pull request into it. The forge runs
+# Checks for main and for every pull request into it. Hanzo Factory runs
 # .hanzo/workflows on its own runners; GitHub Actions is off for this repo.
 name: CI
 
